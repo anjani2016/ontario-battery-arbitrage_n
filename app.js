@@ -594,5 +594,14 @@ document.querySelectorAll('.nav-tab').forEach(tab => {
 
 // Initial Calculation on Page load
 document.addEventListener('DOMContentLoaded', () => {
+    // Initialize Pendo SDK with anonymous visitor.
+    // Empty visitor.id lets the SDK resolve from cookies/localStorage if available,
+    // otherwise falls back to a new anonymous visitor.
+    pendo.initialize({
+        visitor: {
+            id: ''
+        }
+    });
+
     updateAvgFromBills();
 });
