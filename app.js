@@ -85,6 +85,7 @@ const MARKET_BATTERIES = [
 let selectedBatteryId = null; // Cleared by default until selected
 let chartInstance = null;
 let currentStep = 1;
+let lastCalculatedResults = {};
 
 // DOM Elements
 const capInput = document.getElementById('battery-capacity');
@@ -332,6 +333,30 @@ function calculateROI() {
         <strong>${ratioPeak.toFixed(2)}x</strong> your peak period consumption ($4\text{ PM} - 9\text{ PM}$ weekdays).
     `;
 
+    // Store results for use by other track events
+    lastCalculatedResults = {
+        totalAnnualSavings, annualBatterySavings, annualEvSavings,
+        payback, roi, net30Yr, cost, capacity, dailyLoad,
+        annualChargeCost, annualAvoidanceSavings
+    };
+
+    pendo.track("roi_calculation_completed", {
+        battery_capacity_kwh: capacity,
+        battery_efficiency_pct: parseFloat(effInput.value),
+        annual_degradation_pct: parseFloat(degradationInput.value),
+        installed_cost_cad: cost,
+        daily_load_kwh: dailyLoad,
+        ev_charging_shift_enabled: hasEvShift,
+        total_annual_savings_cad: Math.round(totalAnnualSavings),
+        annual_battery_savings_cad: Math.round(annualBatterySavings),
+        annual_ev_savings_cad: Math.round(annualEvSavings),
+        payback_period_years: parseFloat(payback.toFixed(1)),
+        roi_pct: parseFloat(roi.toFixed(1)),
+        net_30yr_returns_cad: Math.round(net30Yr),
+        selected_battery_id: selectedBatteryId || "custom",
+        is_custom_configuration: !selectedBatteryId
+    });
+
     // Update Chart
     updateChart(cashFlows);
 }
@@ -395,7 +420,21 @@ function renderMarketSuggestions(suggestedCap) {
                 capInput.value = battery.capacity;
                 effInput.value = battery.efficiency;
                 costInput.value = battery.cost;
-                
+
+                pendo.track("battery_selected", {
+                    battery_id: battery.id,
+                    battery_brand: battery.brand,
+                    battery_name: battery.name,
+                    battery_capacity_kwh: battery.capacity,
+                    battery_efficiency_pct: battery.efficiency,
+                    battery_cost_cad: battery.cost,
+                    battery_rated_cycles: battery.cycles,
+                    is_ideal_size_match: isIdeal,
+                    fits_installation_space: fitsSpace,
+                    suggested_capacity_kwh: suggestedCap,
+                    user_daily_load_kwh: parseFloat(loadInput.value)
+                });
+
                 goToStep(3);
             };
 
@@ -480,6 +519,7 @@ function updateChart(cashFlowData) {
 // OCR Bill Upload simulation
 billUpload.addEventListener('change', (e) => {
     if (e.target.files && e.target.files[0]) {
+        const file = e.target.files[0];
         uploadZone.style.display = 'none';
         ocrLoader.style.display = 'flex';
         
@@ -498,12 +538,36 @@ billUpload.addEventListener('change', (e) => {
             billM3.value = m3;
             
             updateAvgFromBills();
+
+            const avgDaily = ((m1 + m2 + m3) / 3) / 30.4;
+
+            pendo.track("bill_ocr_scan_completed", {
+                file_name: file.name.substring(0, 50),
+                file_type: file.type,
+                file_size_bytes: file.size,
+                extracted_month_1_kwh: m1,
+                extracted_month_2_kwh: m2,
+                extracted_month_3_kwh: m3,
+                computed_daily_avg_kwh: parseFloat(avgDaily.toFixed(1))
+            });
         }, 2000);
     }
 });
 
 // Reset Wizard helper
 function resetWizard() {
+    const previousBattery = MARKET_BATTERIES.find(b => b.id === selectedBatteryId);
+
+    pendo.track("simulation_reset", {
+        previous_step_reached: currentStep,
+        previous_selected_battery_id: selectedBatteryId || "none",
+        previous_selected_battery_brand: previousBattery ? previousBattery.brand : "none",
+        previous_annual_savings_cad: Math.round(lastCalculatedResults.totalAnnualSavings || 0),
+        previous_payback_years: parseFloat((lastCalculatedResults.payback || 0).toFixed(1)),
+        was_custom_configuration: !selectedBatteryId && currentStep >= 3,
+        completed_full_funnel: currentStep >= 4
+    });
+
     selectedBatteryId = null;
     document.getElementById('bill-input-type').value = 'total';
     document.getElementById('bill-inputs-title').innerText = 'Input Manual Past Months (kWh)';
@@ -528,6 +592,19 @@ function resetWizard() {
             if (parseFloat(capInput.value) !== selectedBattery.capacity || 
                 parseFloat(effInput.value) !== selectedBattery.efficiency || 
                 parseFloat(costInput.value) !== selectedBattery.cost) {
+
+                pendo.track("battery_parameters_customized", {
+                    previous_battery_id: selectedBattery.id,
+                    previous_battery_brand: selectedBattery.brand,
+                    custom_capacity_kwh: parseFloat(capInput.value),
+                    custom_efficiency_pct: parseFloat(effInput.value),
+                    custom_degradation_pct: parseFloat(degradationInput.value),
+                    custom_cost_cad: parseFloat(costInput.value),
+                    original_capacity_kwh: selectedBattery.capacity,
+                    original_efficiency_pct: selectedBattery.efficiency,
+                    original_cost_cad: selectedBattery.cost
+                });
+
                 selectedBatteryId = null;
             }
         }
@@ -556,6 +633,40 @@ document.getElementById('bill-input-type').addEventListener('change', (e) => {
 });
 
 btnFindBatteries.addEventListener('click', () => {
+    const m1 = parseFloat(billM1.value) || 0;
+    const m2 = parseFloat(billM2.value) || 0;
+    const m3 = parseFloat(billM3.value) || 0;
+    const inputType = document.getElementById('bill-input-type').value;
+    const avgVal = (m1 + m2 + m3) / 3;
+
+    let computedMonthly, computedDaily, computedPeak;
+    if (inputType === 'total') {
+        computedMonthly = avgVal;
+        computedDaily = avgVal / 30.4;
+        computedPeak = computedDaily * PROFILE.ULO_BASE.ON_PEAK;
+    } else {
+        computedPeak = avgVal / 30.4;
+        computedDaily = computedPeak / PROFILE.ULO_BASE.ON_PEAK;
+        computedMonthly = computedDaily * 30.4;
+    }
+
+    const suggestedCap = Math.max(5, Math.ceil(computedPeak * 1.2 * 2) / 2);
+
+    pendo.track("energy_profile_submitted", {
+        bill_month_1_kwh: m1,
+        bill_month_2_kwh: m2,
+        bill_month_3_kwh: m3,
+        input_type: inputType,
+        computed_daily_avg_kwh: parseFloat(computedDaily.toFixed(1)),
+        computed_monthly_avg_kwh: Math.round(computedMonthly),
+        computed_peak_load_kwh: parseFloat(computedPeak.toFixed(1)),
+        suggested_battery_capacity_kwh: suggestedCap,
+        space_width_cm: parseFloat(spaceWidth.value) || 0,
+        space_depth_cm: parseFloat(spaceDepth.value) || 0,
+        space_height_cm: parseFloat(spaceHeight.value) || 0,
+        ev_charging_shift_enabled: evToggle.checked
+    });
+
     goToStep(2);
 });
 
@@ -568,6 +679,20 @@ btnBackToStep2.addEventListener('click', () => {
 });
 
 btnGoToStep4.addEventListener('click', () => {
+    const selectedBattery = MARKET_BATTERIES.find(b => b.id === selectedBatteryId);
+
+    pendo.track("implementation_plan_viewed", {
+        selected_battery_id: selectedBatteryId || "custom",
+        selected_battery_brand: selectedBattery ? selectedBattery.brand : "custom",
+        selected_battery_name: selectedBattery ? selectedBattery.name : "custom",
+        total_annual_savings_cad: Math.round(lastCalculatedResults.totalAnnualSavings || 0),
+        payback_period_years: parseFloat((lastCalculatedResults.payback || 0).toFixed(1)),
+        net_30yr_returns_cad: Math.round(lastCalculatedResults.net30Yr || 0),
+        installed_cost_cad: lastCalculatedResults.cost || 0,
+        ev_charging_shift_enabled: evToggle.checked,
+        is_custom_configuration: !selectedBatteryId
+    });
+
     goToStep(4);
 });
 
